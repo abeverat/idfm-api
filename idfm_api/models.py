@@ -2,11 +2,28 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum, unique
 from functools import total_ordering
+from typing import Optional
 from zoneinfo import ZoneInfo
 
 from idfm_api.utils import strip_html
 
 SIRI_DATETIME_FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
+
+
+def _siri_time_text(value) -> Optional[str]:
+    """Return a SIRI time value stripped of whitespace, or None if it is
+    missing: null, not a string, empty or made only of whitespace."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    return text or None
+
+
+def _parse_optional_siri_datetime(value) -> Optional[datetime]:
+    """Parse a SIRI datetime as UTC, or return None if it is missing."""
+    if _siri_time_text(value) is None:
+        return None
+    return _parse_siri_datetime(value)
 
 
 def _parse_siri_datetime(value) -> datetime:
@@ -18,12 +35,13 @@ def _parse_siri_datetime(value) -> datetime:
     (``2026-12-02T22:29:57.000+01:00``), which makes the hardcoded
     ``%Y-%m-%dT%H:%M:%S.%fZ`` format raise a ValueError and kills the
     whole update. Both forms are accepted here and normalised to UTC so
-    callers keep getting a timezone-aware datetime in UTC.
+    callers keep getting a timezone-aware datetime in UTC. A datetime
+    without any offset is assumed to already be in UTC.
     """
-    if not value:
+    text = _siri_time_text(value)
+    if text is None:
         raise ValueError("missing SIRI datetime value")
 
-    text = value.strip()
     if text.endswith("Z"):
         text = text[:-1] + "+00:00"
 
@@ -117,8 +135,8 @@ class InfoData:
     id: str
     name: str
     message: str
-    start_time: datetime
-    end_time: datetime
+    start_time: Optional[datetime]
+    end_time: Optional[datetime]
     severity: int
     type: str
 
@@ -138,8 +156,10 @@ class InfoData:
             name=name,
             id=data.get("id"),
             message=message,
-            start_time=_parse_siri_datetime(data.get("RecordedAtTime")),
-            end_time=_parse_siri_datetime(data.get("ValidUntilTime")),
+            # Either time may be missing, empty or null: keep the message and
+            # leave the time as None rather than failing the whole line.
+            start_time=_parse_optional_siri_datetime(data.get("RecordedAtTime")),
+            end_time=_parse_optional_siri_datetime(data.get("ValidUntilTime")),
             type=data["InfoChannelRef"]["value"],
             severity=data.get("InfoMessageVersion"),
         )
@@ -229,13 +249,13 @@ class TrafficData:
             note = ""
 
         # Since December 2026 PRIM may send one of these times as an empty
-        # string: treat it as missing and use the other one, or skip the visit,
-        # rather than failing the whole stop.
+        # string: treat it (or a blank or null one) as missing and use the
+        # other one, or skip the visit, rather than failing the whole stop.
         call = data["MonitoredVehicleJourney"]["MonitoredCall"]
-        expected_time = call.get("ExpectedArrivalTime") or call.get(
-            "ExpectedDepartureTime"
-        )
-        if not expected_time:
+        expected_time = _siri_time_text(
+            call.get("ExpectedArrivalTime")
+        ) or _siri_time_text(call.get("ExpectedDepartureTime"))
+        if expected_time is None:
             return None
         sch = _parse_siri_datetime(expected_time)
 
